@@ -3,9 +3,14 @@ import { readFileSync, writeFileSync, readdirSync } from 'node:fs';
 // One pass over the input bytes. A packed table maps each byte to its
 // checksum value (digits 0..9, letters of either case 10..35) or -1 for
 // anything else, so case folding and classification are a single load.
-// The scan lives in its own function: locals and a hot loop the JIT can
-// tier up beat module-scope state by a wide margin on a cold run.
-function scan(buf) {
+// The scan lives in its own function, kept small — the head is a compact
+// LLDD fast path plus one four-stage loop rather than four unrolled
+// stages — because on a cold run a smaller function tiers up sooner,
+// which is worth far more than the loop overhead it adds. Input and
+// output are plain Uint8Array views: element loads and stores on them
+// beat the Buffer subclass in the hot loop.
+function scan(raw) {
+  const buf = new Uint8Array(raw.buffer, raw.byteOffset, raw.length);
   const T = new Int8Array(256).fill(-1);
   for (let d = 0; d < 10; d++) T[48 + d] = d;
   for (let k = 0; k < 26; k++) {
@@ -15,7 +20,8 @@ function scan(buf) {
 
   const n = buf.length;
   let cap = n + 64;
-  let out = Buffer.allocUnsafe(cap);
+  let outBuf = Buffer.allocUnsafe(cap);
+  let out = new Uint8Array(outBuf.buffer, outBuf.byteOffset, cap);
   let o = 0;
   let i = 0;
 
@@ -23,101 +29,53 @@ function scan(buf) {
     if (o + 11 > cap) {
       const bigger = Buffer.allocUnsafe(cap * 2);
       bigger.set(out.subarray(0, o));
-      out = bigger;
+      outBuf = bigger;
       cap *= 2;
+      out = new Uint8Array(outBuf.buffer, outBuf.byteOffset, cap);
     }
 
-    // First stripped character must be a letter. If it is not, the answer
-    // is XX INVALID whatever follows, so skip the rest of the line with
-    // the native search instead of walking it byte by byte.
-    while (buf[i] === 32) i++;
-    if (i >= n) { // spaces with no LF: one spaces-only line
-      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      break;
-    }
-    let b = buf[i];
-    if (b === 10) {
-      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      i++;
-      continue;
-    }
-    let t = T[b];
-    if (t < 10) {
-      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      const nl = buf.indexOf(10, i);
-      i = nl < 0 ? n : nl + 1;
-      continue;
-    }
-    const c1 = b >= 97 ? b - 32 : b;
-    const v1 = t;
-    i++;
-
-    // Second stripped character: same rule.
-    while (buf[i] === 32) i++;
-    b = buf[i];
-    t = b === undefined ? -1 : T[b];
-    if (t < 10) {
-      out[o] = 88; out[o + 1] = 88; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      if (b === 10) i++;
-      else if (i < n) {
-        const nl = buf.indexOf(10, i);
-        i = nl < 0 ? n : nl + 1;
+    // Head: two letters then two check digits, spaces ignored. Most
+    // lines start with those four characters compactly, so try that
+    // first; anything else (spaces inside the head, a short line, junk)
+    // falls into the stage loop, which answers XX until both letters
+    // are in and the letters themselves after that, skipping the rest
+    // of a settled line with the native newline search.
+    let c1 = 88, c2 = 88, v1 = 0, v2 = 0, d3 = 0, d4 = 0;
+    const b0 = buf[i], b1 = buf[i + 1], b2 = buf[i + 2], b3 = buf[i + 3];
+    const t0 = T[b0], t1 = T[b1], t2 = T[b2], t3 = T[b3];
+    if (t0 >= 10 && t1 >= 10 && t2 >= 0 && t2 < 10 && t3 >= 0 && t3 < 10) {
+      c1 = b0 >= 97 ? b0 - 32 : b0;
+      c2 = b1 >= 97 ? b1 - 32 : b1;
+      v1 = t0; v2 = t1; d3 = t2; d4 = t3;
+      i += 4;
+    } else {
+      let settled = false;
+      for (let k = 0; k < 4; k++) {
+        while (buf[i] === 32) i++;
+        const b = buf[i];
+        const t = b === undefined ? -1 : T[b];
+        if (k < 2 ? t < 10 : t < 0 || t > 9) {
+          out[o] = k < 2 ? 88 : c1; out[o + 1] = k < 2 ? 88 : c2;
+          out[o + 2] = 32;
+          out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
+          out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
+          o += 11;
+          if (b === 10) i++;
+          else if (i < n) {
+            const nl = buf.indexOf(10, i);
+            i = nl < 0 ? n : nl + 1;
+          }
+          settled = true;
+          break;
+        }
+        if (k === 0) { c1 = b >= 97 ? b - 32 : b; v1 = t; }
+        else if (k === 1) { c2 = b >= 97 ? b - 32 : b; v2 = t; }
+        else if (k === 2) d3 = t;
+        else d4 = t;
+        i++;
       }
-      continue;
+      if (settled) continue;
     }
-    const c2 = b >= 97 ? b - 32 : b;
-    const v2 = t;
-    i++;
-
-    // Both check characters must be digits; a letter or anything else
-    // there settles the line as CC INVALID on the spot.
-    while (buf[i] === 32) i++;
-    b = buf[i];
-    t = b === undefined ? -1 : T[b];
-    if (t < 0 || t > 9) {
-      out[o] = c1; out[o + 1] = c2; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      if (b === 10) i++;
-      else if (i < n) {
-        const nl = buf.indexOf(10, i);
-        i = nl < 0 ? n : nl + 1;
-      }
-      continue;
-    }
-    const d3 = t;
-    i++;
-
-    while (buf[i] === 32) i++;
-    b = buf[i];
-    t = b === undefined ? -1 : T[b];
-    if (t < 0 || t > 9) {
-      out[o] = c1; out[o + 1] = c2; out[o + 2] = 32;
-      out[o + 3] = 73; out[o + 4] = 78; out[o + 5] = 86; out[o + 6] = 65;
-      out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
-      o += 11;
-      if (b === 10) i++;
-      else if (i < n) {
-        const nl = buf.indexOf(10, i);
-        i = nl < 0 ? n : nl + 1;
-      }
-      continue;
-    }
-    const d4 = t;
-    i++;
 
     // Body. The checksum moves the first four characters to the end, so
     // accumulate the body first and fold the head in afterwards. Steps
@@ -132,9 +90,9 @@ function scan(buf) {
     // falls back to a single step. Passing 34 stripped characters or
     // meeting a non-alphanumeric settles the line as invalid, and the
     // remainder is skipped natively.
+    let b, t;
     let pos = 4;
     let r = 0;
-    let state = 0; // 0 = line ended cleanly, 1 = invalid, skip the rest
     while (i < n) {
       b = buf[i];
       t = T[b];
@@ -142,14 +100,14 @@ function scan(buf) {
         const t2 = T[buf[i + 1]];
         if (t2 >= 0) {
           pos += 2;
-          if (pos > 34) { state = 1; break; }
+          if (pos > 34) break;
           if (t < 10) r = t2 < 10 ? r * 3 + t * 10 + t2 : r * 30 + t * 100 + t2;
           else r = t2 < 10 ? r * 30 + t * 10 + t2 : r * 9 + t * 100 + t2;
           if (r > 250000000000000) r %= 97;
           i += 2;
         } else {
           pos++;
-          if (pos > 34) { state = 1; break; }
+          if (pos > 34) break;
           r = t < 10 ? r * 10 + t : r * 3 + t;
           if (r > 250000000000000) r %= 97;
           i++;
@@ -160,13 +118,13 @@ function scan(buf) {
         i++;
         break;
       } else {
-        state = 1;
+        pos = 99; // junk settles the line; pos > 34 marks the skip below
         break;
       }
     }
 
     let valid = false;
-    if (state === 0 && pos >= 15) {
+    if (pos >= 15 && pos <= 34) {
       // Head digits v1 v2 d3 d4 form a six-digit tail and 10^6 is 27
       // mod 97; r is at most 2.5e14 here, so r*27 is still exact and a
       // single reduction finishes the check.
@@ -185,13 +143,13 @@ function scan(buf) {
       out[o + 7] = 76; out[o + 8] = 73; out[o + 9] = 68; out[o + 10] = 10;
       o += 11;
     }
-    if (state === 1) {
+    if (pos > 34) {
       const nl = buf.indexOf(10, i);
       i = nl < 0 ? n : nl + 1;
     }
   }
 
-  return out.subarray(0, o);
+  return outBuf.subarray(0, o);
 }
 
 const env = process.env;

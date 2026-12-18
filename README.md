@@ -23,8 +23,12 @@ standard output instead, for local checks.
 
 ## Approach
 
-- One pass over the input as bytes, inside a single function whose
-  locals and hot loop the JIT can tier up on a cold run.
+- One pass over the input as bytes, inside a single function kept
+  small enough to tier up early on a cold run: the head is a compact
+  two-letters-two-digits fast path plus one four-stage loop for spaced
+  or settled-early lines, instead of four unrolled stages. Input and
+  output are plain `Uint8Array` views, whose element loads and stores
+  beat the `Buffer` subclass in the hot loop.
 - A packed 256-entry table maps every byte to its checksum value —
   digits to 0–9, letters of either case to 10–35, everything else to
   −1 — so classification and case folding are one table load, with no
